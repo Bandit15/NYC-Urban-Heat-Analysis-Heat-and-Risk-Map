@@ -1,0 +1,22 @@
+{
+  "title": "NYC Urban Heat — Part 2 (Hazard, Exposure, Vulnerability, Risk)",
+  "geojson": "data/nyc_tract_heat_risk.geojson",
+  "initial_view": { "center": [40.7128, -74.0060], "zoom": 10 },
+  "fields": {
+    "id": "GEOID",
+    "LST_mean": "LST_mean",
+    "LST_p95": "LST_p95",
+    "HeatFreq": "HeatFreq",
+    "SUHI_mean": "SUHI_mean",
+    "NDVI": "NDVI",
+    "NDBI": "NDBI",
+    "BuiltUpFrac": "BuiltUpFrac",
+    "DistWater": "DistWater",
+    "PopDen": "PopDen",
+    "Hazard": "Hazard",
+    "Exposure": "Exposure",
+    "Vuln": "Vuln",
+    "Risk_mult": "Risk_mult",
+    "Risk_add": "Risk_add"
+  }
+}

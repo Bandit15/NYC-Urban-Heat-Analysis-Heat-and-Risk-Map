@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>NYC Urban Heat — Part 2 Dashboard</title>
+
+  <link rel="stylesheet" href="style.css"/>
+
+  <!-- Leaflet -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+</head>
+
+<body>
+  <div id="app">
+    <div id="sidebar">
+      <h1 id="title">NYC Urban Heat — Part 2</h1>
+      <div class="small">
+        Tract-level drivers (LST, SUHI, NDVI, built-up, distance to water, population) and composite indices (Hazard, Exposure, Vulnerability, Risk).
+        Tip: click a tract to inspect values.
+      </div>
+
+      <div class="card">
+        <div class="small" style="margin-bottom:8px;">Map layer</div>
+        <select id="layerSelect"></select>
+        <div class="small" style="margin-top:8px;">
+          Legend shows quintiles (Q1–Q5) computed from the dataset.
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="small" style="margin-bottom:8px;">Legend</div>
+        <div id="legend" class="legend"></div>
+      </div>
+
+      <div class="card">
+        <div class="small" style="margin-bottom:8px;">Selected tract / Status</div>
+        <div id="selection" class="small">Loading…</div>
+        <hr/>
+        <button id="zoomNYC">Zoom to NYC</button>
+      </div>
+
+      <div class="small" style="margin-top:10px;">
+        Built for GitHub Pages with Leaflet. Data from GEE exports + Python zonal stats (Part 2).
+      </div>
+    </div>
+
+    <div id="map"></div>
+  </div>
+
+<script>
+(async function(){
+
+  // -------------------- Helpers --------------------
+  const fmt = (x, d=3) => (x===null || x===undefined || Number.isNaN(x)) ? "NA" : Number(x).toFixed(d);
+
+  const statusEl = document.getElementById("selection");
+  function setStatus(html){ statusEl.innerHTML = `<div class="small">${html}</div>`; }
+
+  async function fetchJSON(path){
+    setStatus(`Loading: <b>${path}</b> …`);
+    const res = await fetch(path);
+    if (!res.ok){
+      const txt = await res.text().catch(()=> "");
+      throw new Error(`Fetch failed ${res.status} ${res.statusText} for ${path}\n${txt.slice(0,200)}`);
+    }
+    return await res.json();
+  }
+
+  // -------------------- Load config + geojson (robust) --------------------
+  let cfg, geo;
+  try{
+    cfg = await fetchJSON("config.json");
+    geo = await fetchJSON(cfg.geojson);
+    setStatus(`✅ Loaded GeoJSON with <b>${geo.features?.length || 0}</b> features. Click a tract.`);
+  }catch(err){
+    console.error(err);
+    setStatus(
+      `❌ <b>Data load error</b><br/>
+       <pre style="white-space:pre-wrap; margin:8px 0; padding:8px; background:rgba(255,255,255,.04); border:1px solid rgba(255,255,255,.08); border-radius:10px;">${err.message}</pre>
+       <b>Most common fixes:</b><br/>
+       • Run a local server (not file://): <code>python3 -m http.server 8000</code><br/>
+       • Check file path: <code>${(cfg && cfg.geojson) ? cfg.geojson : "data/nyc_tract_heat_risk.geojson"}</code><br/>
+       • Ensure the GeoJSON is inside <code>data/</code> folder`
+    );
+    return;
+  }
+
+  const f = cfg.fields;
+
+  // -------------------- Map init --------------------
+  document.getElementById("title").textContent = cfg.title || "NYC Urban Heat — Part 2";
+
+  const map = L.map("map", { zoomControl:true, preferCanvas:true })
+    .setView(cfg.initial_view.center, cfg.initial_view.zoom);
+
+  const baseLight = L.tileLayer(
+    "https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png",
+    { attribution: '&copy; OpenStreetMap &copy; CARTO' }
+  ).addTo(map);
+
+  const baseDark = L.tileLayer(
+    "https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png",
+    { attribution: '&copy; OpenStreetMap &copy; CARTO' }
+  );
+
+  const baseOSM = L.tileLayer(
+    "https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
+    { attribution: '&copy; OpenStreetMap contributors' }
+  );
+
+  L.control.layers(
+    { "Light": baseLight, "Dark": baseDark, "OSM": baseOSM },
+    {},
+    { collapsed:false }
+  ).addTo(map);
+
+  // -------------------- Layer menu --------------------
+  const LAYERS = [
+    {key:"Risk_mult",  label:"Risk (multiplicative)"},
+    {key:"Risk_add",   label:"Risk (additive)"},
+    {key:"Hazard",     label:"Hazard index"},
+    {key:"Exposure",   label:"Exposure index"},
+    {key:"Vuln",       label:"Vulnerability index"},
+    {key:"LST_p95",    label:"LST p95 (°C)"},
+    {key:"LST_mean",   label:"LST mean (°C)"},
+    {key:"HeatFreq",   label:"Heat frequency (0–1)"},
+    {key:"SUHI_mean",  label:"SUHI mean (°C)"},
+    {key:"NDVI",       label:"NDVI (median)"},
+    {key:"NDBI",       label:"NDBI (median)"},
+    {key:"BuiltUpFrac",label:"Built-up fraction"},
+    {key:"DistWater",  label:"Distance to water (m)"},
+    {key:"PopDen",     label:"WorldPop density (derived)"}
+  ];
+
+  const sel = document.getElementById("layerSelect");
+  LAYERS.forEach(l => {
+    const opt = document.createElement("option");
+    opt.value = l.key;
+    opt.textContent = l.label;
+    sel.appendChild(opt);
+  });
+
+  // -------------------- Quintiles + legend --------------------
+  const ramp5 = (q) => {
+    const colors = ["#ffffcc","#a1dab4","#41b6c4","#2c7fb8","#253494"];
+    const i = Math.max(1, Math.min(5, Number(q))) - 1;
+    return colors[i] || "#ccc";
+  };
+
+  function quantileBreaks(values){
+    const v = values
+      .filter(x => x!==null && x!==undefined && !Number.isNaN(x))
+      .map(Number)
+      .sort((a,b)=>a-b);
+    if (!v.length) return null;
+    const q = (p) => v[Math.floor((v.length-1)*p)];
+    return [q(0), q(0.2), q(0.4), q(0.6), q(0.8), q(1)];
+  }
+
+  function classifyQuintile(x, br){
+    if (x===null || x===undefined || Number.isNaN(x) || !br) return null;
+    const v = Number(x);
+    if (v <= br[1]) return 1;
+    if (v <= br[2]) return 2;
+    if (v <= br[3]) return 3;
+    if (v <= br[4]) return 4;
+    return 5;
+  }
+
+  function renderLegend(activeKey, breaks){
+    const el = document.getElementById("legend");
+    el.innerHTML = "";
+
+    const header = document.createElement("div");
+    header.className = "small";
+    header.style.marginBottom = "8px";
+    header.innerHTML = `<b>${LAYERS.find(d=>d.key===activeKey)?.label || activeKey}</b>`;
+    el.appendChild(header);
+
+    if (!breaks){
+      el.innerHTML += `<div class="small">No numeric values found for this layer.</div>`;
+      return;
+    }
+
+    const items = [
+      {k:1, label:`Q1 (lowest): ${fmt(breaks[0],2)} – ${fmt(breaks[1],2)}`},
+      {k:2, label:`Q2: ${fmt(breaks[1],2)} – ${fmt(breaks[2],2)}`},
+      {k:3, label:`Q3: ${fmt(breaks[2],2)} – ${fmt(breaks[3],2)}`},
+      {k:4, label:`Q4: ${fmt(breaks[3],2)} – ${fmt(breaks[4],2)}`},
+      {k:5, label:`Q5 (highest): ${fmt(breaks[4],2)} – ${fmt(breaks[5],2)}`}
+    ];
+
+    items.forEach(it=>{
+      const div = document.createElement("div");
+      div.className = "item";
+      div.innerHTML = `<span class="swatch" style="background:${ramp5(it.k)}"></span><span>${it.label}</span>`;
+      el.appendChild(div);
+    });
+  }
+
+  // -------------------- Styling + popup --------------------
+  let selectedLayer = null;
+  let activeKey = "Risk_mult";
+  let breaks = null;
+
+  function getVal(props, key){
+    const mapped = f[key] || key;
+    return props[mapped];
+  }
+
+  function computeBreaks(key){
+    const vals = geo.features.map(ft => getVal(ft.properties, key));
+    return quantileBreaks(vals);
+  }
+
+  function styleFeature(p){
+    const v = getVal(p, activeKey);
+    const q = classifyQuintile(v, breaks);
+    const fill = q ? ramp5(q) : "#666";
+    return { color:"rgba(0,0,0,.25)", weight:0.6, fillColor:fill, fillOpacity:0.78 };
+  }
+
+  function popupHTML(p){
+    const id = p[f.id] ?? p["GEOID"] ?? "NA";
+    const v = (k) => getVal(p, k);
+    return `
+      <div style="font-size:12px; line-height:1.35">
+        <div style="font-weight:700; margin-bottom:6px;">Tract GEOID: ${id}</div>
+        <div style="display:grid; grid-template-columns: 1fr auto; gap:4px 10px;">
+          <div><b>${LAYERS.find(d=>d.key===activeKey)?.label || activeKey}</b></div><div><b>${fmt(v(activeKey),3)}</b></div>
+          <div>Risk (mult)</div><div>${fmt(v("Risk_mult"),3)}</div>
+          <div>Risk (add)</div><div>${fmt(v("Risk_add"),3)}</div>
+          <div>Hazard</div><div>${fmt(v("Hazard"),3)}</div>
+          <div>Exposure</div><div>${fmt(v("Exposure"),3)}</div>
+          <div>Vulnerability</div><div>${fmt(v("Vuln"),3)}</div>
+          <div>LST p95</div><div>${fmt(v("LST_p95"),2)}</div>
+          <div>HeatFreq</div><div>${fmt(v("HeatFreq"),3)}</div>
+          <div>NDVI</div><div>${fmt(v("NDVI"),3)}</div>
+          <div>BuiltUpFrac</div><div>${fmt(v("BuiltUpFrac"),3)}</div>
+        </div>
+      </div>
+    `;
+  }
+
+  // init breaks + legend
+  breaks = computeBreaks(activeKey);
+  renderLegend(activeKey, breaks);
+
+  const geoLayer = L.geoJSON(geo, {
+    style: (feature)=>styleFeature(feature.properties),
+    onEachFeature: (feature, layer) => {
+      layer.on("click", () => {
+        if (selectedLayer) geoLayer.resetStyle(selectedLayer);
+        selectedLayer = layer;
+        layer.setStyle({ weight: 2.0, color: "rgba(255,255,255,.75)" });
+
+        const p = feature.properties;
+        layer.bindPopup(popupHTML(p), { maxWidth: 380 }).openPopup();
+
+        const id = p[f.id] ?? p["GEOID"] ?? "NA";
+        document.getElementById("selection").innerHTML = `
+          <div class="kv">
+            <div><b>GEOID</b></div><div><b>${id}</b></div>
+            <div><b>${LAYERS.find(d=>d.key===activeKey)?.label || activeKey}</b></div><div><b>${fmt(getVal(p, activeKey),3)}</b></div>
+            <div>Risk (mult)</div><div>${fmt(getVal(p,"Risk_mult"),3)}</div>
+            <div>Hazard</div><div>${fmt(getVal(p,"Hazard"),3)}</div>
+            <div>Exposure</div><div>${fmt(getVal(p,"Exposure"),3)}</div>
+            <div>Vulnerability</div><div>${fmt(getVal(p,"Vuln"),3)}</div>
+          </div>
+        `;
+      });
+    }
+  }).addTo(map);
+
+  // Fit bounds (with safe fallback)
+  const bounds = geoLayer.getBounds();
+  if (bounds && bounds.isValid()){
+    map.fitBounds(bounds, { padding:[20,20] });
+  } else {
+    map.setView([40.7128, -74.0060], 10);
+  }
+
+  // Change layer
+  function setActive(key){
+    activeKey = key;
+    breaks = computeBreaks(activeKey);
+    renderLegend(activeKey, breaks);
+    geoLayer.setStyle((feature)=>styleFeature(feature.properties));
+  }
+
+  sel.value = activeKey;
+  sel.addEventListener("change", e => setActive(e.target.value));
+
+  // Zoom button
+  document.getElementById("zoomNYC").addEventListener("click", ()=>{
+    if (bounds && bounds.isValid()) map.fitBounds(bounds, { padding:[20,20] });
+    else map.setView([40.7128, -74.0060], 10);
+  });
+
+})();
+</script>
+</body>
+</html>
